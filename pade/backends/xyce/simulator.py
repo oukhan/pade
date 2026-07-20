@@ -24,8 +24,8 @@ class XyceSimulator(Simulator):
         command_prefix: Tokens prepended to the command, e.g.
             ['mpirun', '-np', '4'] for parallel Xyce.
         command_options: Default extra command line options.
-        ascii_output: Emit ASCII rawfiles (-a). Required for read_raw;
-            False produces binary rawfiles for external consumers.
+        ascii_output: Emit ASCII rawfiles (-a). False produces binary
+            rawfiles (smaller/faster; read_raw handles both formats).
 
     Example:
         simulator = XyceSimulator(output_dir='./sim')
