@@ -1,0 +1,15 @@
+Title: RC lowpass de-risk
+Date: Sat Jul 18 22:06:53 2026
+Plotname: Operating Point
+Flags: real
+No. Variables: 3
+No. Points: 1               
+Variables:
+	0	in	notype
+	1	out	notype
+	2	v1:flow(br)	notype
+Values:
+ 0	0.000000000000000e+00
+	0.000000000000000e+00
+	0.000000000000000e+00
+
