@@ -29,4 +29,5 @@ dev = [
     'pandas',
     'psf-utils',  # For parsing Spectre results
     'bokeh',
+    'pytest',  # tests/ (backend suites)
 ]
