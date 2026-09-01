@@ -32,3 +32,22 @@ def read_raw(path: str | Path) -> dict[str, np.ndarray]:
     """
     var_names, _var_types, values = nutmeg.parse_file(path)
     return nutmeg.build_result(var_names, values)
+
+
+def read_raw_plots(path: str | Path) -> list[dict[str, np.ndarray]]:
+    """Read EVERY plot in an ngspice raw file, in file order.
+
+    ``read_raw`` returns only the last plot, which is all a single-analysis
+    run writes. A ``.noise`` analysis writes two: the per-frequency
+    spectral densities (``onoise_spectrum``, ``inoise_spectrum``) first,
+    then the integrated totals. The spectrum is reachable only here.
+
+    Args:
+        path: Path to the ngspice raw file.
+
+    Returns:
+        One name->array dict per plot. The last element equals
+        ``read_raw(path)``.
+    """
+    return [nutmeg.build_result(names, values)
+            for names, _types, values in nutmeg.parse_plots(path)]

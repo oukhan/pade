@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- `nutmeg.parse_plots()` and `ngspice.results_reader.read_raw_plots()`:
+  read EVERY plot in a rawfile, not only the last. A `.noise` analysis
+  writes two plots — the per-frequency spectral densities first, the
+  integrated totals last — so the spectrum was previously unreachable.
+
+### Changed
+- `nutmeg` cuts a rawfile into plots by MEASURING each section from its
+  own `No. Points` x `No. Variables` header rather than splitting on
+  `b'Title:'`. A binary payload is arbitrary little-endian float64 bytes
+  and can contain that sequence by chance; the old split was unsound for
+  multi-plot binary files. `parse_file()` still returns the last plot,
+  unchanged, so every existing caller is unaffected.
+
 ## [0.1.0] — 2026-02-13
 
 First public release.

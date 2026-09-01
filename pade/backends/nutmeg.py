@@ -8,7 +8,9 @@ the common parsing core; each backend's results_reader keeps its own file
 resolution and variable-name normalization.
 
 Dialect variations handled here:
-- appended plots (re-runs): only the last plot is parsed
+- multiple plots in one file (appended re-runs, and the two plots a
+  ``.noise`` analysis writes): ``parse_plots`` returns all of them,
+  ``parse_file`` returns the last
 - padded header fields (Xyce pads 'No. Points:')
 - ASCII complex pairs written as ``re,im`` (ngspice, VACASK) or ``re, im``
   (Xyce)
@@ -29,30 +31,88 @@ _VALUES_MARKER = 'Values:\n'
 def parse_file(path: str | Path) -> tuple[list[str], list[str], np.ndarray]:
     """Parse a nutmeg rawfile (ASCII or binary, auto-detected).
 
+    Returns the LAST plot in the file, which is the one a single-analysis
+    run writes and the one every existing caller expects. Use
+    ``parse_plots`` when the earlier plots matter — a ``.noise`` analysis
+    writes the spectral densities first and the integrated totals last, so
+    this function alone cannot reach the spectrum.
+
     Returns:
         (var_names, var_types, values) where values is an (n_points, n_vars)
         array — complex128 for complex plots (ac, noise), float64 otherwise.
     """
+    return parse_plots(path)[-1]
+
+
+def parse_plots(
+    path: str | Path,
+) -> list[tuple[list[str], list[str], np.ndarray]]:
+    """Parse EVERY plot in a nutmeg rawfile, in file order.
+
+    A rawfile carries more than one plot in two ordinary cases: analyses
+    appended by a re-run, and a single ``.noise`` analysis, which writes
+    the per-frequency spectral densities and then the integrated totals.
+
+    Returns:
+        One (var_names, var_types, values) tuple per plot. Never empty:
+        a file with no ``Title:`` at all is treated as one plot, which is
+        how a bare header-and-values fragment used to parse.
+    """
     path = Path(path)
     buf = path.read_bytes()
+    return [_parse_section(sec, str(path))
+            for sec in _plot_sections(buf, str(path))]
 
-    # A rawfile may contain multiple plots (appended on re-run); parse only
-    # the last one. (A binary payload could in principle contain the byte
-    # sequence 'Title:'; per-run output files make that a non-issue here.)
-    sections = buf.split(b'Title:')
-    if len(sections) > 1:
-        buf = b'Title:' + sections[-1]
 
+def _plot_sections(buf: bytes, source: str) -> list[bytes]:
+    """Cut a rawfile into one buffer per plot.
+
+    Sections are MEASURED, not searched. Splitting on ``b'Title:'`` is
+    what this module used to do, and it is unsound for binary payloads:
+    those are arbitrary little-endian float64 bytes and can contain that
+    sequence by chance. The header states ``No. Points`` and ``No.
+    Variables``, which fixes the payload length exactly, so each binary
+    section's end is computed and the next section starts there. ASCII
+    bodies hold no such hazard and end at the next line-initial
+    ``Title:``.
+    """
+    sections: list[bytes] = []
+    pos, n = 0, len(buf)
+    while pos < n:
+        start = buf.find(b'Title:', pos)
+        if start < 0:
+            break
+        bidx = buf.find(_BINARY_MARKER, start)
+        vidx = buf.find(_VALUES_MARKER.encode(), start)
+        if bidx >= 0 and (vidx < 0 or bidx < vidx):
+            header = buf[start:bidx].decode('utf-8', 'replace')
+            var_names, _types, n_points, is_complex = _parse_header(
+                header, source)
+            per = 2 if is_complex else 1
+            end = (bidx + len(_BINARY_MARKER)
+                   + n_points * len(var_names) * per * 8)
+        elif vidx >= 0:
+            nxt = buf.find(b'\nTitle:', vidx)
+            end = n if nxt < 0 else nxt + 1
+        else:
+            end = n
+        sections.append(buf[start:min(end, n)])
+        pos = max(end, start + 1)
+    return sections or [buf]
+
+
+def _parse_section(buf: bytes, source: str
+                   ) -> tuple[list[str], list[str], np.ndarray]:
+    """Parse one plot section (ASCII or binary, auto-detected)."""
     bidx = buf.find(_BINARY_MARKER)
     if bidx < 0:
-        return parse_text(buf.decode('utf-8', 'replace'), source=str(path))
+        return parse_text(buf.decode('utf-8', 'replace'), source=source)
 
     header = buf[:bidx].decode('utf-8', 'replace')
-    var_names, var_types, n_points, is_complex = _parse_header(
-        header, str(path))
+    var_names, var_types, n_points, is_complex = _parse_header(header, source)
     payload = buf[bidx + len(_BINARY_MARKER):]
     values = _parse_binary(payload, n_points, len(var_names), is_complex,
-                           str(path))
+                           source)
     return var_names, var_types, values
 
 
