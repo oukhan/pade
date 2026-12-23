@@ -158,8 +158,10 @@ class SpiceNetlistReader(NetlistReader):
         Returns:
             Dict mapping subckt name to {'terminals': [...], 'parameters': {...}}
         """
-        content = path.read_text()
+        return self._parse_text(path.read_text())
 
+    def _parse_text(self, content: str) -> dict:
+        """`_parse_file` over netlist TEXT (same rules, same result)."""
         # Handle line continuations (+ at start of line)
         content = re.sub(r'\n\s*\+\s*', ' ', content)
 
@@ -250,3 +252,88 @@ def load_subckt(path: str, subckt_name: Optional[str] = None) -> type[Cell]:
     """
     reader = SpiceNetlistReader()
     return reader.read_subckt(path, subckt_name)
+
+
+class TextNetlistCell(NetlistCell):
+    """A NetlistCell whose definition is netlist TEXT held in memory.
+
+    Made by `load_subckt_text`; written only by the exact writers
+    (`pade.backends.ngspice.exact_writer`), which emit `source_text`
+    VERBATIM as the definition and name the subcircuit `cell_name`
+    unchanged on the instance line -- no parameter-encoded renaming, no
+    `{param}` substitution, no dropped comments. An instance carries only
+    the parameters its caller passed, as ``name=value`` after the
+    subcircuit name, in the order given. (The stock `SpiceNetlistWriter`
+    knows nothing of in-memory text: it reads `source_path`, which is
+    None here, so do not hand it one of these.)
+
+    Class attributes (set by `load_subckt_text`): `source_text`,
+    `subckt_name`, `terminal_names`, `param_defaults` (the definition's
+    own ``name=default`` pairs, informational).
+    """
+
+    source_text: str = ''
+    subckt_name: str = ''
+    terminal_names: tuple = ()
+    param_defaults: dict = {}
+
+    def __init__(self, instance_name=None, parent=None, **params):
+        mult = params.pop('mult', None)
+        if mult is not None:
+            raise ValueError(
+                f'{self.subckt_name}: an exact deck writes one instance '
+                f'line per instance; pass m=<n> as a parameter if the '
+                f'subcircuit takes one, or add each copy by name')
+        super().__init__(instance_name=instance_name, parent=parent,
+                         cell_name=self.subckt_name, source_path=None,
+                         terminals=list(self.terminal_names))
+        for name, value in params.items():
+            self.set_parameter(name, value)
+
+    @classmethod
+    def info(cls) -> str:
+        terms_str = ', '.join(cls.terminal_names)
+        params_str = ', '.join(f'{k}={v.default}'
+                               for k, v in cls.param_defaults.items())
+        return f'{cls.subckt_name}({terms_str}) parameters: {params_str}'
+
+
+def load_subckt_text(text: str, name: Optional[str] = None) -> type[TextNetlistCell]:
+    """A `TextNetlistCell` class for subcircuit `name` defined in `text`.
+
+    `text` is kept VERBATIM (every byte: comments, blank lines, other
+    subcircuits it holds, any `.option` card, a trailing newline or none)
+    and is what the exact writers emit as the definition; `name` keeps
+    its spelling. `name` may be omitted when `text` defines exactly one
+    subcircuit; with several, it names the one the instances call (the
+    others are its closure, written with it). Ports and parameter
+    defaults are read off the `.subckt` line (``+`` continuations
+    joined), as `load_subckt` reads a file.
+
+    Example:
+        Dut = load_subckt_text(text, 'inv_ref_eq0')
+        writer.generate_netlist([Statement(raw='* dut'), Dut, ...])
+    """
+    if not isinstance(text, str):
+        raise TypeError(f'load_subckt_text needs str text, got {type(text).__name__}')
+    subckts = SpiceNetlistReader()._parse_text(text)
+    if not subckts:
+        raise ValueError('No subcircuits found in the text')
+    if name is None:
+        if len(subckts) > 1:
+            raise ValueError(f'Multiple subcircuits found: {list(subckts)}. '
+                             'Specify name.')
+        name = next(iter(subckts))
+    if name not in subckts:
+        raise ValueError(f"Subcircuit '{name}' not found. "
+                         f'Available: {list(subckts)}')
+    data = subckts[name]
+    cls = type(name, (TextNetlistCell,), {
+        'source_text': text,
+        'subckt_name': name,
+        'terminal_names': tuple(data['terminals']),
+        'param_defaults': dict(data['parameters']),
+        '__qualname__': name,
+        '__module__': __name__,
+    })
+    return cls

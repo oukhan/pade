@@ -1,0 +1,22 @@
+* equivalence/1 bench tran (tran)
+* bench point: corner=ff vdd_scale=0.9 temp_c=125.0 statistics=none seed=None
+.option temp=125.0
+.lib "/foss/pdks/ihp-sg13g2/libs.tech/ngspice/models/cornerMOSlv.lib" mos_ff
+.lib "/foss/pdks/ihp-sg13g2/libs.tech/ngspice/models/cornerCAP.lib" cap_bcs
+.lib "/foss/pdks/ihp-sg13g2/libs.tech/ngspice/models/cornerRES.lib" res_bcs
+* ours-schematic
+* inv_ref port sizing on ihp_sg13g2 444927ac840c
+.subckt inv_ref_eq0 out vss in vdd
+Xd0 out in vss vss sg13_lv_nmos w=1.155u l=0.13u ng=1 m=2
+Xd1 out in vdd vdd sg13_lv_pmos w=0.8u l=0.1274u ng=1 m=2
+.ends inv_ref_eq0
+veq_0_out eq_out0 eq_pin0_out 0
+veq_0_vss 0 eq_pin0_vss 0
+veq_0_in eq_in eq_pin0_in 0
+veq_0_vdd eq_sup eq_pin0_vdd 0
+xdut0 eq_pin0_out eq_pin0_vss eq_pin0_in eq_pin0_vdd inv_ref_eq0
+cload0 eq_out0 0 1e-14
+vsup eq_sup 0 1.08
+vin eq_in 0 PULSE(0 1.08 1e-09 1e-10 1e-10 5e-09 1e-08)
+.tran 2.5000000000000003e-12 2.1e-08
+.end

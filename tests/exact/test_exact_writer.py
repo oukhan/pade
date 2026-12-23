@@ -1,0 +1,438 @@
+"""The exact writers rebuild REAL decks byte for byte.
+
+Every fixture under ``fixtures/`` is a deck copied unchanged from a real
+run of the silicon_agent porting / sizing flows (the deck TEXT those
+flows wrote with string formatting, before PADE wrote any of them):
+
+- ``ngspice_vtc_ihp_carried.spice``  -- an IHP VTC bench at a carried PVT
+  point (``.option temp``, three ``.lib`` sections);
+- ``ngspice_tran_ihp_carried.spice`` -- the IHP transient bench (PULSE);
+- ``ngspice_vtc_gf180_arming_control.spice`` -- gf180, the arming proof's
+  control (a seed card, no statistics);
+- ``ngspice_vtc_gf180_armed_repeat.spice`` -- gf180, armed mismatch at
+  seed 1, plus the arming proof's trailing repeat comment (a line after
+  ``.end``, appended to the written deck by its caller);
+- ``ngspice_capture_ihp_save.spice`` -- an operating-point capture deck
+  (two ``.save`` cards; a DUT text of three subcircuits);
+- ``xyce_dc_sweep.cir``, ``xyce_dc_sens_list.cir``,
+  ``xyce_tran_sens.cir`` -- the Xyce sensitivity decks (``.global_param``,
+  a ``.dc`` range and a ``.dc ... list``, ``.sens``, ``.options <pkg>``).
+
+Each test hand-builds the item sequence (raw comments, typed statements,
+the DUT as a TextNetlistCell from its text, stdlib sources and loads with
+explicit names) and asserts the writer's text equals the file's bytes.
+Values are given the way the flows computed them (e.g. the sweep step is
+``vdd / 300``), so the test also pins ``repr`` formatting.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from pade.backends.ngspice.exact_writer import ExactNetlistWriter as SpiceExact
+from pade.backends.ngspice.netlist_reader import (TextNetlistCell,
+                                                   load_subckt_text)
+from pade.backends.ngspice.netlist_writer import SpiceNetlistWriter
+from pade.backends.xyce.exact_writer import ExactNetlistWriter as XyceExact
+from pade.core.exact import ExactTestbench
+from pade.core.testbench import Testbench
+from pade.statement import IC, Analysis, Include, Options, Save, Statement
+from pade.stdlib import B, C, I, R, V
+
+FIX = Path(__file__).parent / 'fixtures'
+IHP_NG = '/foss/pdks/ihp-sg13g2/libs.tech/ngspice/models'
+IHP_XY = '/foss/pdks/ihp-sg13g2/libs.tech/xyce/models'
+GF_NG = '/foss/pdks/gf180mcuD/libs.tech/ngspice'
+
+#: the porting flow's bench constants these decks were written with
+VTC_STEPS, VTC_LEAD_IN, TRAN_STEPS = 300, 1, 4000
+
+
+def fixture(name: str) -> str:
+    return (FIX / name).read_bytes().decode('utf-8')
+
+
+def raw(text: str) -> Statement:
+    return Statement(raw=text)
+
+
+def ihp_libs(root, mos, cap, res):
+    return [Include(f'{root}/cornerMOSlv.lib', selector=mos),
+            Include(f'{root}/cornerCAP.lib', selector=cap),
+            Include(f'{root}/cornerRES.lib', selector=res)]
+
+
+def gf_libs(corner, res, mim):
+    return [Include(f'{GF_NG}/design.ngspice'),
+            Include(f'{GF_NG}/sm141064.ngspice', selector=corner),
+            Include(f'{GF_NG}/sm141064.ngspice', selector=f'section={res}'),
+            Include(f'{GF_NG}/sm141064.ngspice', selector=mim)]
+
+
+def wire(cell, *nets):
+    cell.connect([t.name for t in cell.get_all_terminals()], list(nets))
+    return cell
+
+
+def bench_body(tb, dut, k=0, *, load_f=1e-14):
+    """One DUT on the bench: a 0 V ammeter per port, the instance, the
+    load -- the porting bench's layout, one element per item."""
+    node = {'vdd': 'eq_sup', 'vss': '0', 'in': 'eq_in', 'out': f'eq_out{k}'}
+    items = []
+    for p in dut.terminal_names:
+        items.append(wire(V(f'veq_{k}_{p}', tb, value=0), node[p],
+                          f'eq_pin{k}_{p}'))
+    items.append(wire(dut(f'xdut{k}', tb),
+                      *[f'eq_pin{k}_{p}' for p in dut.terminal_names]))
+    items.append(wire(C(f'cload{k}', tb, c=load_f), f'eq_out{k}', '0'))
+    return items
+
+
+def vtc_tail(tb, vdd):
+    step = vdd / VTC_STEPS
+    return [wire(V('vsup', tb, value=vdd), 'eq_sup', '0'),
+            wire(V('vin', tb, value=0), 'eq_in', '0'),
+            Analysis('dc', src='vin', start=-VTC_LEAD_IN * step, stop=vdd,
+                     step=step)]
+
+
+IHP_DUT_VTC = """* inv_ref port sizing on ihp_sg13g2 6cb569da5145
+.subckt inv_ref_eq0 out vss in vdd
+Xd0 out in vss vss sg13_lv_nmos w=1.155u l=0.13u ng=1 m=2
+Xd1 out in vdd vdd sg13_lv_pmos w=0.8160000000000001u l=0.13u ng=1 m=2
+.ends inv_ref_eq0"""
+
+IHP_DUT_TRAN = """* inv_ref port sizing on ihp_sg13g2 444927ac840c
+.subckt inv_ref_eq0 out vss in vdd
+Xd0 out in vss vss sg13_lv_nmos w=1.155u l=0.13u ng=1 m=2
+Xd1 out in vdd vdd sg13_lv_pmos w=0.8u l=0.1274u ng=1 m=2
+.ends inv_ref_eq0"""
+
+XYCE_DUT = """* inv_ref sizing on ihp_sg13g2 7e3390740f44 (sens)
+.subckt inv_ref_eq0 out vss in vdd
+Xd0 out in vss vss sg13_lv_nmos w={1.155e-06*xs_w0} l={1.3e-07*xs_l0} ng=1 m=2
+Xd1 out in vdd vdd sg13_lv_pmos w={8e-07*xs_w1} l={1.3e-07*xs_l1} ng=1 m=2
+.ends inv_ref_eq0"""
+
+GF_GOLDEN_DUT = """* golden inv_ref sliced from silicon/src/silicon_designs/gf180mcud/inv_ref/drawn/inv_ref.spice @ c62c92dbef3c
+* closure: inv_ref
+* generated by silicon_agent.porting.golden — do not edit
+
+.subckt inv_ref_eq0 out vss in vdd
+Xd0 out in vss vss nfet_03v3 w=0.85u l=0.3u nf=1 m=2
+Xd1 out in vdd vdd pfet_03v3 w=1.7u l=0.3u nf=1 m=2
+.ends inv_ref_eq0"""
+
+#: three subcircuits; ends with a newline, so the deck has a blank line
+CAPTURE_DUT = """* inv_ref - Generated by PADE
+
+.subckt nfet_W1P155_L0P13_NF1_M1_eq0 d g s b
+XM d g s b sg13_lv_nmos w=1.155u l=0.13u ng=1 m=1
+.ends nfet_W1P155_L0P13_NF1_M1_eq0
+
+.subckt pfet_W0P8_L0P13_NF1_M1_eq0 d g s b
+XM d g s b sg13_lv_pmos w=0.8u l=0.13u ng=1 m=1
+.ends pfet_W0P8_L0P13_NF1_M1_eq0
+
+.subckt inv_ref_eq0 vdd vss in out
+Xd0_u0 out in vss vss nfet_W1P155_L0P13_NF1_M1_eq0
+Xd0_u1 out in vss vss nfet_W1P155_L0P13_NF1_M1_eq0
+Xd2_u0 out in vdd vdd pfet_W0P8_L0P13_NF1_M1_eq0
+Xd2_u1 out in vdd vdd pfet_W0P8_L0P13_NF1_M1_eq0
+.ends inv_ref_eq0
+"""
+
+
+# --- the item sequences of the real decks ----------------------------------
+
+def ngspice_vtc_items():
+    tb = Testbench('vtc')
+    vdd = 1.2 * 0.9
+    dut = load_subckt_text(IHP_DUT_VTC)
+    return [raw('* equivalence/1 bench vtc (vtc)'),
+            raw('* bench point: corner=fs vdd_scale=0.9 temp_c=125.0 '
+                'statistics=none seed=None'),
+            Options('option', temp=125.0),
+            *ihp_libs(IHP_NG, 'mos_fs', 'cap_typ', 'res_typ'),
+            raw('* ours-schematic'), dut, *bench_body(tb, dut),
+            *vtc_tail(tb, vdd)]
+
+
+def ngspice_tran_items():
+    tb = Testbench('tran')
+    vdd = 1.2 * 0.9
+    delay, edge, width, period = 1e-09, 1e-10, 5e-09, 1e-08
+    dut = load_subckt_text(IHP_DUT_TRAN, 'inv_ref_eq0')
+    return [raw('* equivalence/1 bench tran (tran)'),
+            raw('* bench point: corner=ff vdd_scale=0.9 temp_c=125.0 '
+                'statistics=none seed=None'),
+            Options('option', temp=125.0),
+            *ihp_libs(IHP_NG, 'mos_ff', 'cap_bcs', 'res_bcs'),
+            raw('* ours-schematic'), dut, *bench_body(tb, dut),
+            wire(V('vsup', tb, value=vdd), 'eq_sup', '0'),
+            wire(V('vin', tb, PULSE=(0, vdd, delay, edge, edge, width,
+                                     period)), 'eq_in', '0'),
+            Analysis('tran', step=period / TRAN_STEPS,
+                     stop=delay + 2 * period)]
+
+
+def gf180_items(seed, armed):
+    tb = Testbench('gf')
+    stats = 'mismatch' if armed else 'none'
+    dut = load_subckt_text(GF_GOLDEN_DUT)
+    return [raw('* equivalence/1 bench vtc (vtc)'),
+            raw(f'* bench point: corner=tt vdd_scale=1.0 temp_c=None '
+                f'statistics={stats} seed={seed}'),
+            *gf_libs('typical', 'res_typical', 'mimcap_typical'),
+            *([raw('.param sw_stat_mismatch=1')] if armed else []),
+            Options('option', seed=seed),
+            raw('* golden-schematic'), dut, *bench_body(tb, dut),
+            *vtc_tail(tb, 3.3)]
+
+
+def capture_items():
+    tb = Testbench('cap')
+    dut = load_subckt_text(CAPTURE_DUT, 'inv_ref_eq0')
+    signals = ['v(eq_in)', 'v(eq_out0)'] + [
+        f'i(veq_0_{p})' for p in ('in', 'out', 'vdd', 'vss')]
+    for dev, model in (('xd0_u0', 'nmos'), ('xd0_u1', 'nmos'),
+                       ('xd2_u0', 'pmos'), ('xd2_u1', 'pmos')):
+        signals += [f'@n.xdut0.{dev}.xm.nsg13_lv_{model}[{q}]'
+                    for q in ('ids', 'vgs', 'vds', 'vsb', 'vth', 'vdss',
+                              'gm', 'gds', 'gmb', 'cgs', 'cgd', 'cgb')]
+    return [raw('* equivalence/1 bench vtc (vtc)'),
+            *ihp_libs(IHP_NG, 'mos_tt', 'cap_typ', 'res_typ'),
+            Save(signals[:48]), Save(signals[48:]),
+            raw('* port-twin'), dut, *bench_body(tb, dut),
+            *vtc_tail(tb, 1.2)]
+
+
+def xyce_head(kind, mos, temp):
+    return [raw(f'* equivalence/1 bench {kind} ({kind})'),
+            *ihp_libs(IHP_XY, mos, 'cap_typ', 'res_typ'),
+            Options('device', temp=temp),
+            raw('* subject')]
+
+
+KNOBS = 'xs_l0=1.0 xs_w0=1.0 xs_l1=1.0 xs_w1=1.0'
+PARAMS = 'xs_l0,xs_w0,xs_l1,xs_w1'
+
+
+def xyce_dc_items(points=None):
+    tb = Testbench('xdc')
+    vdd = 1.2 * 0.9
+    dut = load_subckt_text(XYCE_DUT)
+    if points is None:
+        step = vdd / VTC_STEPS
+        sweep = Analysis('dc', src='xs_vin', start=-VTC_LEAD_IN * step,
+                         stop=vdd, step=step)
+    else:
+        sweep = Analysis('dc', src='xs_vin', values=points)
+    items = [*xyce_head('vtc', 'mos_sf', 125.0), dut, *bench_body(tb, dut),
+             raw(f'.global_param {KNOBS} xs_vdd={vdd!r} xs_vin=0.0'),
+             wire(V('vsup', tb, value='{xs_vdd}'), 'eq_sup', '0'),
+             wire(V('vin', tb, value='{xs_vin}'), 'eq_in', '0'),
+             sweep, raw('.print dc precision=15 v(eq_in) v(eq_out0)')]
+    if points is not None:
+        items += [Analysis('sens', objfunc='{v(eq_out0)}',
+                           param=f'xs_vin,{PARAMS}'),
+                  Options('sensitivity', direct=1, adjoint=1),
+                  raw('.print sens precision=15')]
+    return items
+
+
+#: the list sweep's input levels, as the sizing tool chose them (read off
+#: the real deck: they are that run's inputs, not something computed here)
+DC_LIST = [-0.0036000000000000003, 0.0, 0.44547822228167416,
+           0.44907822228167416, 0.45267822228167415, 0.531754826678687,
+           0.532654826678687, 0.533554826678687, 0.5347238508132834,
+           0.6026371376535958, 0.6062371376535959, 0.6098371376535959, 1.08]
+
+
+def xyce_tran_items():
+    tb = Testbench('xtran')
+    delay, edge, width, period = 1e-09, 1e-10, 5e-09, 1e-08
+    step = period / TRAN_STEPS
+    dut = load_subckt_text(XYCE_DUT)
+    return [*xyce_head('tran', 'mos_tt', 27.0), dut, *bench_body(tb, dut),
+            raw(f'.global_param {KNOBS} xs_vdd=1.2'),
+            wire(V('vsup', tb, value='{xs_vdd}'), 'eq_sup', '0'),
+            wire(V('vin', tb, PULSE=(0, '{xs_vdd}', delay, edge, edge, width,
+                                     period)), 'eq_in', '0'),
+            Analysis('tran', step=step, stop=delay + 2 * period, start=0,
+                     tmax=step),
+            Options('timeint', reltol=1e-06, abstol=1e-12),
+            raw('.print tran precision=15 v(eq_in) v(eq_out0)'),
+            Analysis('sens', objfunc='{v(eq_out0)}', param=PARAMS),
+            Options('sensitivity', direct=1, adjoint=0),
+            raw('.print sens precision=15')]
+
+
+#: the arming proof's repeat note (silicon_agent.sim.statistics._REPEAT_NOTE)
+REPEAT = ('* arming proof: the seed-1 deck again (a comment; nothing '
+          'simulated changes)\n')
+
+CASES = {
+    'ngspice_vtc_ihp_carried.spice': (SpiceExact, ngspice_vtc_items, ''),
+    'ngspice_tran_ihp_carried.spice': (SpiceExact, ngspice_tran_items, ''),
+    'ngspice_vtc_gf180_arming_control.spice':
+        (SpiceExact, lambda: gf180_items(2, armed=False), ''),
+    'ngspice_vtc_gf180_armed_repeat.spice':
+        (SpiceExact, lambda: gf180_items(1, armed=True), REPEAT),
+    'ngspice_capture_ihp_save.spice': (SpiceExact, capture_items, ''),
+    'xyce_dc_sweep.cir': (XyceExact, xyce_dc_items, ''),
+    'xyce_dc_sens_list.cir': (XyceExact, lambda: xyce_dc_items(DC_LIST), ''),
+    'xyce_tran_sens.cir': (XyceExact, xyce_tran_items, ''),
+}
+
+
+@pytest.mark.parametrize('name', sorted(CASES))
+def test_real_deck_is_rebuilt_byte_for_byte(name):
+    writer, build, after_end = CASES[name]
+    text = writer().generate_netlist(build()) + after_end
+    assert text.encode('utf-8') == (FIX / name).read_bytes()
+
+
+def test_every_fixture_deck_has_a_case():
+    decks = {p.name for p in FIX.iterdir() if p.suffix in ('.spice', '.cir')
+             and not p.name.startswith('dut_')}
+    assert decks == set(CASES)
+
+
+# --- negative controls -------------------------------------------------------
+
+def test_reordered_items_do_not_match():
+    """Two items swapped (the first two ammeters), or a model line moved
+    to after the DUT: the same cards in another order are another deck."""
+    want = fixture('ngspice_vtc_ihp_carried.spice')
+    items = ngspice_vtc_items()
+    assert SpiceExact().generate_netlist(items) == want
+    i = next(k for k, it in enumerate(items)
+             if getattr(it, 'instance_name', '') == 'veq_0_out')
+    swapped = items[:i] + [items[i + 1], items[i]] + items[i + 2:]
+    assert SpiceExact().generate_netlist(swapped) != want
+    moved = items[:3] + items[4:9] + [items[3]] + items[9:]
+    assert sorted(map(id, moved)) == sorted(map(id, items))
+    assert SpiceExact().generate_netlist(moved) != want
+
+
+def test_the_stock_writer_does_not_reproduce_a_real_deck():
+    """Why the exact writer exists: the stock layout (header, hoisting,
+    engineering notation, encoded names, trailing options) moves bytes."""
+    tb = Testbench('vtc')
+    dut_v = V('vsup', tb, dc=1.08)
+    wire(dut_v, 'eq_sup', '0')
+    text = SpiceNetlistWriter().generate_netlist(
+        tb, [Include(f'{IHP_NG}/cornerMOSlv.lib', selector='mos_fs')])
+    assert text.startswith('* vtc - Generated by PADE')
+    assert '.options filetype=ascii' in text
+    assert text != fixture('ngspice_vtc_ihp_carried.spice')
+
+
+# --- load_subckt_text --------------------------------------------------------
+
+def test_load_subckt_text_round_trips_a_real_dut_verbatim():
+    """The signed-off gf180 PEX netlist: comments, blank lines, an
+    `.option scale` card and a bare `.ends` all come back byte for byte,
+    and the subcircuit keeps its name and port order."""
+    text = (FIX / 'dut_gf180_inv_ref_pex.spice').read_bytes().decode()
+    Dut = load_subckt_text(text)
+    assert issubclass(Dut, TextNetlistCell)
+    assert Dut.subckt_name == Dut.__name__ == 'inv_ref_flat'
+    assert Dut.terminal_names == ('vdd', 'vss', 'in', 'out')
+    assert Dut.source_text is text
+    assert SpiceExact().format_item(Dut) == text
+    tb = Testbench('t')
+    x = wire(Dut('xdut0', tb), 'a', 'b', 'c', 'd')
+    assert x.cell_name == 'inv_ref_flat'
+    assert SpiceExact().format_item(x) == 'xdut0 a b c d inv_ref_flat'
+    deck = SpiceExact().generate_netlist([Dut, x])
+    assert deck == text + '\nxdut0 a b c d inv_ref_flat\n.end\n'
+
+
+def test_load_subckt_text_picks_one_of_several_and_keeps_params():
+    Dut = load_subckt_text(CAPTURE_DUT, 'inv_ref_eq0')
+    assert Dut.terminal_names == ('vdd', 'vss', 'in', 'out')
+    with pytest.raises(ValueError, match='Multiple subcircuits'):
+        load_subckt_text(CAPTURE_DUT)
+    with pytest.raises(ValueError, match='not found'):
+        load_subckt_text(CAPTURE_DUT, 'nope')
+    with pytest.raises(ValueError, match='No subcircuits'):
+        load_subckt_text('* nothing here\n')
+    P = load_subckt_text('.subckt amp a b\n+ c w=1u l=0.5u\nr1 a b 1k\n.ends')
+    assert P.terminal_names == ('a', 'b', 'c')
+    assert set(P.param_defaults) == {'w', 'l'}
+    tb = Testbench('t')
+    x = wire(P('x1', tb, w=2e-06, l='0.5u'), 'n1', 'n2', '0')
+    assert SpiceExact().format_item(x) == 'x1 n1 n2 0 amp w=2e-06 l=0.5u'
+    with pytest.raises(ValueError, match='one instance line'):
+        P('x2', tb, mult=2)
+
+
+# --- the writer's own rules ----------------------------------------------------
+
+def test_exact_testbench_and_write_netlist(tmp_path):
+    tb = ExactTestbench('deck')
+    tb.add(raw('* t'), wire(R('r1', tb, r=1000.0), 'a', '0'),
+           wire(V('v1', tb, DC=0.5, AC=1), 'a', '0'))
+    path = SpiceExact().write_netlist(tb, tmp_path, [Analysis('op')])
+    assert path.name == 'deck.spice'
+    assert path.read_bytes() == b'* t\nr1 a 0 1000.0\nv1 a 0 DC 0.5 AC 1\n.op\n.end\n'
+    xpath = XyceExact().write_netlist([raw('* t')], tmp_path, name='x')
+    assert xpath.name == 'x.cir' and xpath.read_text() == '* t\n.end\n'
+    with pytest.raises(ValueError, match='already in the deck'):
+        tb.add(tb.items[0])
+    with pytest.raises(TypeError, match='no deck order'):
+        SpiceExact().generate_netlist(Testbench('plain'))
+
+
+def test_values_and_cards():
+    w = SpiceExact()
+    assert w.format_value(1e-14) == '1e-14'
+    assert w.format_value(0.1 + 0.2) == '0.30000000000000004'
+    assert w.format_value(0) == '0' and w.format_value('10f') == '10f'
+    np = pytest.importorskip('numpy')
+    assert w.format_value(np.float64(1.08)) == '1.08'
+    for bad in (True, None, [1.0]):
+        with pytest.raises(TypeError):
+            w.format_value(bad)
+    assert w.format_item(Options(reltol=1e-4)) == '.options reltol=0.0001'
+    assert w.format_item(Analysis('ac', variation='dec', points=10, start=1.0,
+                                  stop=1e9)) == '.ac dec 10 1.0 1000000000.0'
+    assert w.format_item(Analysis('op')) == '.op'
+    assert w.format_item(Analysis('tran', step=1e-9, stop=1e-6, uic=True)) \
+        == '.tran 1e-09 1e-06 uic'
+    assert w.format_item(IC(out=0.0)) == '.ic v(out)=0.0'
+    assert w.format_item(Include('/m.lib', selector='section=tt')) \
+        == '.lib "/m.lib" tt'
+    with pytest.raises(ValueError, match='needs stop='):
+        w.format_item(Analysis('tran', step=1e-9))
+    with pytest.raises(ValueError, match='unknown parameters'):
+        w.format_item(Analysis('dc', src='v1', start=0, stop=1, step=0.1,
+                               typo=1))
+    with pytest.raises(ValueError, match='no package'):
+        w.format_item(Options('timeint', reltol=1e-4))
+    x = XyceExact()
+    assert x.format_item(Options('nonlin', maxstep=200)) \
+        == '.options nonlin maxstep=200'
+    with pytest.raises(ValueError, match='names its package'):
+        x.format_item(Options(reltol=1e-4))
+    with pytest.raises(ValueError, match='no .save'):
+        x.format_item(Save(['out']))
+
+
+def test_elements():
+    w = SpiceExact()
+    tb = Testbench('t')
+    assert w.format_item(wire(I('ib', tb, DC=1e-06), 'vdd', 'n1')) \
+        == 'ib vdd n1 DC 1e-06'
+    assert w.format_item(wire(B('bx', tb, expr='v(a)*2'), 'o', '0')) \
+        == 'bx o 0 V=v(a)*2'
+    with pytest.raises(ValueError, match="start with 'v'"):
+        w.format_item(wire(V('src', tb, value=1.0), 'a', '0'))
+    with pytest.raises(ValueError, match='no value'):
+        w.format_item(wire(V('v9', tb), 'a', '0'))
+    with pytest.raises(ValueError, match='unconnected'):
+        w.format_item(C('c1', tb, c=1e-15))
+    with pytest.raises(TypeError, match='Statement'):
+        w.generate_netlist(['* a bare string'])

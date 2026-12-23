@@ -11,6 +11,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   read EVERY plot in a rawfile, not only the last. A `.noise` analysis
   writes two plots — the per-frequency spectral densities first, the
   integrated totals last — so the spectrum was previously unreachable.
+- Exact netlist writers: `pade.backends.ngspice.exact_writer.ExactNetlistWriter`
+  and `pade.backends.xyce.exact_writer.ExactNetlistWriter`. They write an
+  ORDERED item sequence (raw `Statement`s, typed statements, subcircuit
+  definitions from text, named instances) with no header, blank lines,
+  section comments, hoisting, value re-formatting (a float is `repr`) or
+  trailing options, ending `.end\n`. `pade.core.exact.ExactTestbench`
+  carries that order through a `prepare(cell, statements)` path. Tests in
+  `tests/exact/` rebuild eight real decks byte for byte.
+- `ngspice.netlist_reader.load_subckt_text(text, name=None)`: a
+  `TextNetlistCell` class whose definition is the given text, verbatim,
+  under its own name (no parameter-encoded renaming). The stock writers
+  are unchanged.
 
 ### Changed
 - `nutmeg` cuts a rawfile into plots by MEASURING each section from its

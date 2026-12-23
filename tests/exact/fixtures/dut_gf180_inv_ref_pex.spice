@@ -1,0 +1,23 @@
+* sanitized-by silicon_agent.verification.pex v1
+* SPICE3 file created from inv_ref_flat.ext - technology: gf180mcuD
+
+.option scale=5n
+
+.subckt inv_ref_flat vdd vss in out
+X0 vss in out vss nfet_03v3 ad=20400 pd=580 as=10200 ps=290 w=170 l=60
+X1 vdd in out vdd pfet_03v3 ad=40800 pd=920 as=20400 ps=460 w=340 l=60
+X2 out in vss vss nfet_03v3 ad=10200 pd=290 as=20400 ps=580 w=170 l=60
+X3 out in vdd vdd pfet_03v3 ad=20400 pd=460 as=40800 ps=920 w=340 l=60
+C0 a_0_112# in 0.04697f
+C1 a_0_112# vdd 0.22844f
+C2 a_0_112# vss 0.36765f
+C3 a_724_112# in 0.0148f
+C4 a_724_112# vdd 0.2362f
+C5 a_724_112# vss 0.3781f
+C6 in out 0.16308f
+C7 in vdd 0.35095f
+C8 in vss 0.4106f
+C9 out vdd 0.29069f
+C10 out vss 0.24691f
+C11 vdd vss 2.1548f
+.ends
