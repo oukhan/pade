@@ -23,6 +23,10 @@ else:
 
 Items are joined by newlines, in the order given, and the deck ends with
 ``.end`` and a newline. Nothing is added, hoisted, renamed or reordered.
+After ``.end`` comes the TRAILER, verbatim: an `ExactTestbench`'s
+``trailer``, or ``trailer=`` for an item sequence -- comment and blank
+lines only, ending with a newline (`pade.core.exact.check_trailer`: the
+simulator reads nothing after ``.end``, so a card there is refused).
 
 Values: a float is ``repr(float)`` (``1e-14``, ``0.0036000000000000003``),
 an int is ``str`` (``0``, ``2``), a string is verbatim (``{xs_vdd}``,
@@ -77,6 +81,7 @@ from typing import Optional, Sequence, Union
 from pade.backends.base import NetlistWriter
 from pade.backends.ngspice.netlist_reader import TextNetlistCell
 from pade.core.cell import Cell
+from pade.core.exact import check_trailer
 from pade.statement import Statement, Analysis, Options, Save, Include, IC
 
 
@@ -96,21 +101,27 @@ class ExactNetlistWriter(NetlistWriter):
 
     def generate_netlist(self, items: Union[Sequence, Cell],
                          statements: Optional[Sequence[Statement]] = None,
-                         output_dir=None) -> str:
-        """The deck text of `items` (then `statements`), ending ``.end\\n``.
+                         output_dir=None,
+                         trailer: Optional[str] = None) -> str:
+        """The deck text of `items` (then `statements`), ending ``.end\\n``
+        and then the trailer.
 
-        `items` is a sequence, or an `ExactTestbench` (its ``items``).
-        `statements` (optional) follow the items, so a simulator's
-        ``prepare(cell, statements)`` path works unchanged."""
+        `items` is a sequence, or an `ExactTestbench` (its ``items``, and
+        its ``trailer``). `statements` (optional) follow the items, so a
+        simulator's ``prepare(cell, statements)`` path works unchanged.
+        `trailer` is the text after ``.end`` for an item SEQUENCE (module
+        docstring); a testbench states its own, and giving both is
+        refused."""
         seq = self._items_of(items) + list(statements or ())
         lines = [self.format_item(item) for item in seq]
         lines += ['.end', '']
-        return '\n'.join(lines)
+        return '\n'.join(lines) + self._trailer_of(items, trailer)
 
     def write_netlist(self, items: Union[Sequence, Cell],
                       output_dir: Union[str, Path],
                       statements: Optional[Sequence[Statement]] = None,
-                      name: Optional[str] = None) -> Path:
+                      name: Optional[str] = None,
+                      trailer: Optional[str] = None) -> Path:
         """Write the deck to ``<output_dir>/<name><extension>`` and return
         the path; `name` defaults to the testbench's cell name (required
         for a plain sequence)."""
@@ -124,8 +135,18 @@ class ExactNetlistWriter(NetlistWriter):
         path = output_dir / f'{name}{self.extension}'
         # newline='' : the text's own '\n' reach the file untranslated
         with open(path, 'w', newline='') as f:
-            f.write(self.generate_netlist(items, statements))
+            f.write(self.generate_netlist(items, statements,
+                                          trailer=trailer))
         return path
+
+    @staticmethod
+    def _trailer_of(items, trailer: Optional[str]) -> str:
+        own = getattr(items, 'trailer', None) if isinstance(items, Cell) \
+            else None
+        if own and trailer is not None:
+            raise ValueError('the testbench states its own trailer; do not '
+                             'give trailer= as well')
+        return check_trailer(own or trailer or '')
 
     @staticmethod
     def _items_of(items) -> list:

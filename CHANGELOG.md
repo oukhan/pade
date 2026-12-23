@@ -19,6 +19,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   trailing options, ending `.end\n`. `pade.core.exact.ExactTestbench`
   carries that order through a `prepare(cell, statements)` path. Tests in
   `tests/exact/` rebuild eight real decks byte for byte.
+- Exact writers: a TRAILER after `.end` -- `ExactTestbench(trailer=)` /
+  `set_trailer()`, or `generate_netlist(..., trailer=)` /
+  `write_netlist(..., trailer=)` for an item sequence -- written verbatim
+  (a repeat run's comment that changes a deck's text, and so its cache
+  key, while nothing simulated changes). Comment and blank lines only,
+  ending with a newline (`pade.core.exact.check_trailer`): a card after
+  `.end` is never read, so it is refused rather than written as if live.
+- `ExactTestbench.remove(item)`: takes an item out of the deck; an
+  instance is also disconnected and dropped from the subcells, so its
+  name is free again (a deck built without one of its sources).
 - `ngspice.netlist_reader.load_subckt_text(text, name=None)`: a
   `TextNetlistCell` class whose definition is the given text, verbatim,
   under its own name (no parameter-encoded renaming). The stock writers

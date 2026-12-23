@@ -11,7 +11,7 @@ flows wrote with string formatting, before PADE wrote any of them):
   control (a seed card, no statistics);
 - ``ngspice_vtc_gf180_armed_repeat.spice`` -- gf180, armed mismatch at
   seed 1, plus the arming proof's trailing repeat comment (a line after
-  ``.end``, appended to the written deck by its caller);
+  ``.end``: the writer's TRAILER);
 - ``ngspice_capture_ihp_save.spice`` -- an operating-point capture deck
   (two ``.save`` cards; a DUT text of three subcircuits);
 - ``xyce_dc_sweep.cir``, ``xyce_dc_sens_list.cir``,
@@ -288,9 +288,14 @@ CASES = {
 
 @pytest.mark.parametrize('name', sorted(CASES))
 def test_real_deck_is_rebuilt_byte_for_byte(name):
+    """Each fixture, from its item sequence (and its trailer: the text
+    after ``.end``), through the writer and through an ExactTestbench."""
     writer, build, after_end = CASES[name]
-    text = writer().generate_netlist(build()) + after_end
+    text = writer().generate_netlist(build(), trailer=after_end or None)
     assert text.encode('utf-8') == (FIX / name).read_bytes()
+    tb = ExactTestbench('deck', trailer=after_end)
+    tb.items.extend(build())
+    assert writer().generate_netlist(tb) == text
 
 
 def test_every_fixture_deck_has_a_case():
@@ -436,3 +441,74 @@ def test_elements():
         w.format_item(C('c1', tb, c=1e-15))
     with pytest.raises(TypeError, match='Statement'):
         w.generate_netlist(['* a bare string'])
+
+
+# --- the trailer (text after .end) and remove ---------------------------------
+
+def test_the_trailer_follows_end_verbatim(tmp_path):
+    """The arming proof's repeat deck is the deck plus one comment after
+    ``.end``: the testbench's trailer, written after ``.end`` byte for
+    byte by both writers and by write_netlist (the prepare path)."""
+    tb = ExactTestbench('deck')
+    tb.add(raw('* t'), wire(R('r1', tb, r=1000.0), 'a', '0'))
+    assert SpiceExact().generate_netlist(tb) == '* t\nr1 a 0 1000.0\n.end\n'
+    tb.set_trailer(REPEAT)
+    want = '* t\nr1 a 0 1000.0\n.op\n.end\n' + REPEAT
+    assert SpiceExact().generate_netlist(tb, [Analysis('op')]) == want
+    path = SpiceExact().write_netlist(tb, tmp_path, [Analysis('op')])
+    assert path.read_bytes() == want.encode()
+    assert XyceExact().generate_netlist(tb).endswith('.end\n' + REPEAT)
+    seq = [raw('* t')]
+    assert SpiceExact().generate_netlist(seq, trailer='*a\n\n* b\n') == \
+        '* t\n.end\n*a\n\n* b\n'
+    xpath = XyceExact().write_netlist(seq, tmp_path, name='x',
+                                      trailer='* x\n')
+    assert xpath.read_text() == '* t\n.end\n* x\n'
+
+
+def test_a_trailer_card_is_refused():
+    """Negative controls: a CARD after ``.end`` (the simulator never
+    reads it, so it would look live while it is not), a trailer without
+    its final newline, a non-str, and a trailer given twice are refused;
+    an empty trailer is no trailer."""
+    with pytest.raises(ValueError, match='not a comment'):
+        ExactTestbench('d', trailer='.op\n')
+    tb = ExactTestbench('d')
+    with pytest.raises(ValueError, match='not a comment'):
+        tb.set_trailer('* fine\nr1 a 0 1\n')
+    with pytest.raises(ValueError, match='end with a newline'):
+        tb.set_trailer('* no newline')
+    with pytest.raises(TypeError, match='trailer is text'):
+        tb.set_trailer(None)
+    with pytest.raises(ValueError, match='not a comment'):
+        SpiceExact().generate_netlist([raw('* t')], trailer='.end\n')
+    tb.set_trailer('* one\n')
+    with pytest.raises(ValueError, match='own trailer'):
+        SpiceExact().generate_netlist(tb, trailer='* two\n')
+    tb.set_trailer('')
+    assert SpiceExact().generate_netlist(tb) == '.end\n'
+
+
+def test_remove_takes_an_item_out_and_frees_its_name():
+    """`remove` drops that very item from the deck; an instance leaves the
+    testbench's subcells and its nets, so a new source of the same name
+    can take its place (Xyce's sensitivity decks build the bench without
+    its supply, then add their own). Removing an item twice, or one never
+    added, raises."""
+    tb = ExactTestbench('deck')
+    head = raw('* t')
+    vsup = wire(V('vsup', tb, value=1.2), 'sup', '0')
+    tail = wire(R('r1', tb, r=1.0), 'sup', '0')
+    tb.add(head, vsup, tail)
+    assert tb.remove(vsup) is vsup
+    assert tb.items == [head, tail]
+    assert 'vsup' not in tb.subcells
+    assert all(t.net is None for t in vsup.get_all_terminals())
+    tb.add(wire(V('vsup', tb, value='{xs_vdd}'), 'sup', '0'))
+    assert SpiceExact().generate_netlist(tb) == \
+        '* t\nr1 sup 0 1.0\nvsup sup 0 {xs_vdd}\n.end\n'
+    with pytest.raises(ValueError, match='not in the deck'):
+        tb.remove(vsup)
+    with pytest.raises(ValueError, match='not in the deck'):
+        tb.remove(raw('* t'))
+    assert tb.remove(head) is head
